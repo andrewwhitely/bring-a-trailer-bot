@@ -11,13 +11,4 @@ crons = ["*/5 * * * *"]
 binding = "BAT_STATE"
 id = "70aedc26e7834bf188fcc1af068fafd3"
 
-[env.production]
-name = "bring-a-trailer-bot"
-triggers = { crons = ["*/5 * * * *"] }
-kv_namespaces = [{ binding = "BAT_STATE", id = "70aedc26e7834bf188fcc1af068fafd3" }]
-
-[env.staging]
-name = "bring-a-trailer-bot-staging"
-
-# Environment variables will be set via wrangler secret
-# wrangler secret put DISCORD_WEBHOOK_URL
+# Secret, set once with: npx wrangler secret put DISCORD_WEBHOOK_URL

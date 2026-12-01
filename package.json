@@ -6,10 +6,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node test-worker.js",
-    "test:worker": "wrangler dev --local",
-    "preview": "node preview-server.js",
-    "preview:stop": "pkill -f 'node preview-server.js'"
+    "test": "node --test 'test/*.test.js'",
+    "tail": "wrangler tail"
   },
   "keywords": [
     "discord",
@@ -22,5 +20,6 @@
   "license": "MIT",
   "devDependencies": {
     "wrangler": "^3.0.0"
-  }
+  },
+  "type": "module"
 }
