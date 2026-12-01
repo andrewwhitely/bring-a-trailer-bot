@@ -2,11 +2,22 @@ name = "bring-a-trailer-bot"
 main = "index.js"
 compatibility_date = "2024-01-01"
 
+# Check the BaT feed every 5 minutes
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Remembers which listings have already been posted (survives Worker restarts)
+[[kv_namespaces]]
+binding = "BAT_STATE"
+id = "70aedc26e7834bf188fcc1af068fafd3"
+
 [env.production]
 name = "bring-a-trailer-bot"
+triggers = { crons = ["*/5 * * * *"] }
+kv_namespaces = [{ binding = "BAT_STATE", id = "70aedc26e7834bf188fcc1af068fafd3" }]
 
 [env.staging]
 name = "bring-a-trailer-bot-staging"
 
 # Environment variables will be set via wrangler secret
-# wrangler secret put DISCORD_WEBHOOK_URL 
+# wrangler secret put DISCORD_WEBHOOK_URL

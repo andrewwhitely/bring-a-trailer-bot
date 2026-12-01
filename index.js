@@ -4,8 +4,13 @@
 // Configuration
 const RSS_FEED_URL = 'https://bringatrailer.com/feed/';
 
-// Store the last processed item to avoid duplicates
-let lastProcessedItem = null;
+// KV key holding the links of listings already posted.
+// Kept in KV (not a variable) because Workers restart often and lose memory.
+const SEEN_KEY = 'seen_links';
+const MAX_SEEN = 300; // the feed only holds ~20 items, so this is plenty
+const EMBEDS_PER_MESSAGE = 10; // Discord's limit
+const BAT_ORANGE = 0xff6b35;
+const NO_RESERVE_GREEN = 0x3ba55c;
 
 // Function to fetch and parse RSS feed
 async function fetchRSSFeed() {
@@ -68,6 +73,7 @@ function decodeXMLEntities(text) {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))) // e.g. &#215; -> ×
     .replace(/<!\[CDATA\[/g, '') // Remove CDATA start
     .replace(/\]\]>/g, '') // Remove CDATA end
     .replace(/<[^>]*>/g, '') // Remove HTML tags
@@ -88,166 +94,160 @@ function decodeXMLEntitiesForImages(text) {
     .replace(/\]\]>/g, ''); // Remove CDATA end but keep HTML tags
 }
 
+// First sentence of the description, e.g. "This 1982 Cadillac ... is finished in
+// beige over tan leather and is powered by a 4.1-liter V8 ..."
+function summarize(description) {
+  if (!description) return '';
+  const firstSentence = description.match(/^.*?[.!?](?=\s|$)/);
+  let text = firstSentence ? firstSentence[0] : description;
+  if (text.length > 280) text = text.slice(0, 277).trimEnd() + '…';
+  return text;
+}
+
+function extractImage(content) {
+  if (!content) return null;
+  const match = content.match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (!match) return null;
+  const url = match[1].replace(/&#038;|&amp;/g, '&').split('?')[0];
+  try {
+    new URL(url);
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 // Function to create Discord embed for a listing
 function createListingEmbed(item) {
+  const noReserve = /no reserve/i.test(item.title);
   const embed = {
-    color: 0xff6b35,
-    title: item.title,
+    color: noReserve ? NO_RESERVE_GREEN : BAT_ORANGE,
+    title: item.title.slice(0, 256),
     url: item.link,
-    description: item.description
-      ? item.description.substring(0, 2000)
-      : 'No description available',
-    timestamp: new Date(item.pubDate).toISOString(),
-    footer: {
-      text: 'Bring a Trailer',
-    },
+    description: summarize(item.description) || undefined,
+    footer: { text: noReserve ? 'Bring a Trailer · No Reserve' : 'Bring a Trailer' },
   };
 
-  // Try to extract image from content
-  if (item.content) {
-    // Look for various image patterns
-    const imagePatterns = [
-      /<img[^>]+src="([^"]+)"/i,
-      /<img[^>]+src='([^']+)'/i,
-      /background-image:\s*url\(['"]?([^'")\s]+)['"]?\)/i,
-      /<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i,
-      /<meta[^>]+name="twitter:image"[^>]+content="([^"]+)"/i,
-    ];
+  const date = new Date(item.pubDate);
+  if (!isNaN(date)) embed.timestamp = date.toISOString();
 
-    let imageUrl = null;
-    for (const pattern of imagePatterns) {
-      const match = item.content.match(pattern);
-      if (match && match[1]) {
-        imageUrl = match[1];
-        break;
-      }
-    }
-
-    if (imageUrl) {
-      // Clean up the URL
-      imageUrl = imageUrl
-        .replace(/&#038;/g, '&') // Fix encoded ampersands
-        .replace(/&amp;/g, '&') // Fix HTML entities
-        .split('?')[0]; // Remove query parameters
-
-      // Validate the URL
-      try {
-        new URL(imageUrl);
-        embed.image = { url: imageUrl };
-        console.log('🖼️ Added image to embed:', imageUrl);
-      } catch (error) {
-        console.log('⚠️ Invalid image URL, skipping:', imageUrl);
-      }
-    }
-  }
+  const image = extractImage(item.content);
+  if (image) embed.image = { url: image };
 
   return embed;
 }
 
-// Function to post to Discord webhook
-async function postToDiscord(embed, webhookUrl) {
-  try {
-    if (!webhookUrl) {
-      console.error('❌ DISCORD_WEBHOOK_URL not configured');
-      return false;
-    }
-
+// Post up to 10 embeds in one webhook message. Retries once if rate limited.
+async function postToDiscord(embeds, webhookUrl) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     const response = await fetch(webhookUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        embeds: [embed],
-      }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ embeds }),
     });
 
-    if (response.ok) {
-      console.log('✅ Posted new listing to Discord');
-      return true;
-    } else {
-      console.error(
-        '❌ Failed to post to Discord:',
-        response.status,
-        response.statusText
-      );
-      return false;
+    if (response.ok) return true;
+
+    if (response.status === 429) {
+      const body = await response.json().catch(() => ({}));
+      const waitMs = Math.ceil((body.retry_after ?? 2) * 1000);
+      console.log(`⏳ Rate limited by Discord, waiting ${waitMs}ms`);
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
     }
-  } catch (error) {
-    console.log('error:: ', error);
-    console.error('❌ Error posting to Discord:', error.message);
+
+    console.error('❌ Failed to post to Discord:', response.status, await response.text());
     return false;
   }
+  return false;
 }
 
-// Function to check for new listings and post them
-async function checkForNewListings(webhookUrl) {
-  try {
-    const items = await fetchRSSFeed();
+async function loadSeen(kv) {
+  const raw = await kv.get(SEEN_KEY);
+  return raw ? JSON.parse(raw) : null;
+}
 
-    if (items.length === 0) {
-      console.log('⚠️ No items found in RSS feed');
-      return;
-    }
+async function saveSeen(kv, links) {
+  await kv.put(SEEN_KEY, JSON.stringify(links.slice(-MAX_SEEN)));
+}
 
-    const latestItem = items[0];
+// Check the feed and post every listing we haven't posted before
+async function checkForNewListings(env) {
+  const webhookUrl = env.DISCORD_WEBHOOK_URL;
+  const kv = env.BAT_STATE;
 
-    // Check if this is a new item (not processed before)
-    if (!lastProcessedItem || latestItem.link !== lastProcessedItem.link) {
-      console.log(`🚗 New listing found: ${latestItem.title}`);
-
-      const embed = createListingEmbed(latestItem);
-      const success = await postToDiscord(embed, webhookUrl);
-
-      if (success) {
-        // Update last processed item
-        lastProcessedItem = latestItem;
-      }
-    } else {
-      console.log('ℹ️ No new listings found');
-    }
-  } catch (error) {
-    console.error('❌ Error checking for new listings:', error.message);
+  const items = await fetchRSSFeed();
+  if (items.length === 0) {
+    console.log('⚠️ No items found in RSS feed');
+    return { posted: 0 };
   }
+
+  const seen = await loadSeen(kv);
+
+  // First run: remember what's already in the feed without posting it,
+  // so the channel doesn't get flooded with 20 old listings.
+  if (seen === null) {
+    await saveSeen(kv, items.map((i) => i.link).reverse());
+    console.log(`🌱 First run: recorded ${items.length} existing listings`);
+    return { posted: 0, seeded: items.length };
+  }
+
+  const seenSet = new Set(seen);
+  // Feed is newest-first; post oldest-first so the channel reads in order
+  const fresh = items.filter((i) => !seenSet.has(i.link)).reverse();
+
+  if (fresh.length === 0) {
+    console.log('ℹ️ No new listings found');
+    return { posted: 0 };
+  }
+
+  console.log(`🚗 ${fresh.length} new listing(s)`);
+  let posted = 0;
+
+  for (let i = 0; i < fresh.length; i += EMBEDS_PER_MESSAGE) {
+    const batch = fresh.slice(i, i + EMBEDS_PER_MESSAGE);
+    const ok = await postToDiscord(batch.map(createListingEmbed), webhookUrl);
+    if (!ok) break; // leave the rest unmarked so the next run retries them
+
+    seen.push(...batch.map((item) => item.link));
+    await saveSeen(kv, seen);
+    posted += batch.length;
+  }
+
+  return { posted };
 }
 
 // Cloudflare Workers event handler
 export default {
-  // Scheduled event (runs every 5 minutes)
+  // Scheduled event (cron in wrangler.toml)
   async scheduled(event, env, ctx) {
     console.log('⏰ Scheduled RSS feed check triggered');
-    await checkForNewListings(env.DISCORD_WEBHOOK_URL);
+    await checkForNewListings(env);
   },
 
   // HTTP request handler (for testing)
   async fetch(request, env, ctx) {
-    // Validate webhook URL
     if (!env.DISCORD_WEBHOOK_URL) {
-      return new Response('❌ DISCORD_WEBHOOK_URL not configured', {
-        status: 500,
-      });
+      return new Response('❌ DISCORD_WEBHOOK_URL not configured', { status: 500 });
+    }
+    if (!env.BAT_STATE) {
+      return new Response('❌ BAT_STATE KV namespace not bound', { status: 500 });
     }
 
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      return new Response(
-        JSON.stringify({
-          status: 'OK',
-          timestamp: new Date().toISOString(),
-          rss_feed: RSS_FEED_URL,
-          webhook_configured: !!env.DISCORD_WEBHOOK_URL,
-        }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }
-      );
+      return Response.json({
+        status: 'OK',
+        timestamp: new Date().toISOString(),
+        rss_feed: RSS_FEED_URL,
+        webhook_configured: true,
+      });
     }
 
     if (url.pathname === '/check') {
-      await checkForNewListings(env.DISCORD_WEBHOOK_URL);
-      return new Response('Check completed', { status: 200 });
+      const result = await checkForNewListings(env);
+      return Response.json(result);
     }
 
     return new Response('Discord BAT Bot is running!', { status: 200 });
